@@ -84,6 +84,15 @@ app.delete("/api/products/:id", async (req, res) => {
   res.status(204).send();
 });
 
+// Ruta de prueba para confirmar que el repositorio funciona
+app.get("/api/info", (_req, res) => {
+  res.json({
+    proyecto: "API Express con MySQL",
+    autor: "Juan Ake",
+    mensaje: "Repositorio funcionando correctamente ✅",
+  });
+});
+
 // Start
 const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, () =>
