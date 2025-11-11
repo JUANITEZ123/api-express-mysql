@@ -1,395 +1,458 @@
-// index.js (reemplazo total)
+// index.js
 require("dotenv/config");
 const express = require("express");
 const cors = require("cors");
-const { pool } = require("./connection");
+const { pool, ping } = require("./connection");
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-/* =========================
-   Helpers
-========================= */
-
-// Reglas del examen
-const MAX_ITEMS = 5;
-const MAX_TOTAL = 3500;
-
-// Calcula total y valida cantidad de ítems
-function validateAndCalcTotal(details = []) {
-  if (!Array.isArray(details) || details.length === 0) {
-    throw new Error("Debe enviar al menos un producto en 'details'.");
-  }
-  if (details.length > MAX_ITEMS) {
-    throw new Error(
-      `No se pueden guardar más de ${MAX_ITEMS} productos por compra.`
-    );
-  }
-  let total = 0;
-  for (const d of details) {
-    if (!d.product_id || d.quantity == null || d.price == null) {
-      throw new Error(
-        "Cada detalle debe incluir product_id, quantity y price."
-      );
-    }
-    const qty = Number(d.quantity);
-    const price = Number(d.price);
-    if (qty <= 0 || price < 0) {
-      throw new Error("quantity debe ser > 0 y price >= 0.");
-    }
-    total += qty * price;
-  }
-  if (total > MAX_TOTAL) {
-    throw new Error(`El total de la compra no puede pasar de $${MAX_TOTAL}.`);
-  }
-  return Number(total.toFixed(2));
-}
-
-// Arma una compra con detalles (JOINs)
-async function getPurchaseById(id) {
-  // Trae la compra (con el nombre del usuario)
-  const [rowsP] = await pool.query(
-    `SELECT p.id, u.name AS user, p.total, p.status, p.purchase_date
-       FROM purchases p
-       LEFT JOIN users u ON u.id = p.user_id
-      WHERE p.id = ?`,
-    [id]
-  );
-  if (!rowsP.length) return null;
-
-  const purchase = rowsP[0];
-
-  // Trae los detalles (con nombre del producto)
-  const [rowsD] = await pool.query(
-    `SELECT pd.id, pr.name AS product, pd.product_id, pd.quantity, pd.price,
-            (pd.quantity * pd.price) AS subtotal
-       FROM purchase_details pd
-       LEFT JOIN products pr ON pr.id = pd.product_id
-      WHERE pd.purchase_id = ?`,
-    [id]
-  );
-
-  return {
-    id: purchase.id,
-    user: purchase.user || null,
-    total: Number(purchase.total),
-    status: purchase.status,
-    purchase_date: purchase.purchase_date,
-    details: rowsD.map((d) => ({
-      id: d.id,
-      product: d.product || null,
-      product_id: d.product_id,
-      quantity: Number(d.quantity),
-      price: Number(d.price),
-      subtotal: Number(d.subtotal),
-    })),
-  };
-}
-
-// Lista todas las compras con detalles
-async function listPurchases() {
-  const [rows] = await pool.query(
-    `SELECT 
-        p.id            AS purchase_id,
-        p.total,
-        p.status,
-        p.purchase_date,
-        u.name          AS user,
-        pd.id           AS detail_id,
-        pd.product_id,
-        pd.quantity,
-        pd.price,
-        (pd.quantity * pd.price) AS subtotal,
-        pr.name         AS product
-     FROM purchases p
-     LEFT JOIN users u ON u.id = p.user_id
-     LEFT JOIN purchase_details pd ON pd.purchase_id = p.id
-     LEFT JOIN products pr ON pr.id = pd.product_id
-     ORDER BY p.id, pd.id`
-  );
-
-  const map = new Map();
-  for (const r of rows) {
-    if (!map.has(r.purchase_id)) {
-      map.set(r.purchase_id, {
-        id: r.purchase_id,
-        user: r.user || null,
-        total: Number(r.total),
-        status: r.status,
-        purchase_date: r.purchase_date,
-        details: [],
-      });
-    }
-    if (r.detail_id) {
-      map.get(r.purchase_id).details.push({
-        id: r.detail_id,
-        product: r.product || null,
-        product_id: r.product_id,
-        quantity: Number(r.quantity),
-        price: Number(r.price),
-        subtotal: Number(r.subtotal),
-      });
-    }
-  }
-  return Array.from(map.values());
-}
-
-// Resta stock (validando que alcance)
-async function discountStock(conn, details) {
-  for (const d of details) {
-    const [[prod]] = await conn.query(
-      "SELECT stock FROM products WHERE id = ?",
-      [d.product_id]
-    );
-    if (!prod) throw new Error(`Producto ${d.product_id} no existe.`);
-    if (Number(prod.stock) < Number(d.quantity)) {
-      throw new Error(`Stock insuficiente para product_id ${d.product_id}.`);
-    }
-  }
-  for (const d of details) {
-    await conn.query("UPDATE products SET stock = stock - ? WHERE id = ?", [
-      d.quantity,
-      d.product_id,
-    ]);
-  }
-}
-
-// Devuelve stock (cuando se actualiza o elimina)
-async function restoreStock(conn, purchaseId) {
-  const [details] = await conn.query(
-    "SELECT product_id, quantity FROM purchase_details WHERE purchase_id = ?",
-    [purchaseId]
-  );
-  for (const d of details) {
-    await conn.query("UPDATE products SET stock = stock + ? WHERE id = ?", [
-      d.quantity,
-      d.product_id,
-    ]);
-  }
-}
-
-/* =========================
-   Healthcheck
-========================= */
+// ------------------------ Healthcheck ------------------------
 app.get("/health", async (_req, res) => {
   try {
-    const [[{ now }]] = await pool.query("SELECT NOW() AS now");
+    const now = await ping();
     res.json({ ok: true, dbTime: now });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e) });
   }
 });
 
-/* =========================
-   POST /api/purchases
-========================= */
-app.post("/api/purchases", async (req, res) => {
+// ============================================================
+// ===============           PRODUCTS           ===============
+// ============================================================
+app.get("/api/products", async (_req, res) => {
   try {
-    const { user_id, status, details } = req.body || {};
+    const [rows] = await pool.query("SELECT * FROM products ORDER BY id");
+    res.json(rows);
+  } catch (e) {
+    res.status(500).json({ error: "Error al obtener productos" });
+  }
+});
+
+app.get("/api/products/:id", async (req, res) => {
+  try {
+    const [rows] = await pool.query("SELECT * FROM products WHERE id = ?", [
+      req.params.id,
+    ]);
+    if (!rows.length) return res.status(404).json({ message: "Not found" });
+    res.json(rows[0]);
+  } catch (e) {
+    res.status(500).json({ error: "Error al obtener producto" });
+  }
+});
+
+app.post("/api/products", async (req, res) => {
+  try {
+    const { name, description, price, stock, image } = req.body;
+    if (!name || price == null || stock == null) {
+      return res
+        .status(400)
+        .json({ message: "name, price, stock son requeridos" });
+    }
+    const [result] = await pool.query(
+      `INSERT INTO products (name, description, price, stock, image, created_at)
+       VALUES (?, ?, ?, ?, ?, NOW())`,
+      [name, description ?? null, price, stock, image ?? null]
+    );
+    const [rows] = await pool.query("SELECT * FROM products WHERE id = ?", [
+      result.insertId,
+    ]);
+    res.status(201).json(rows[0]);
+  } catch (e) {
+    res.status(500).json({ error: "Error al crear producto" });
+  }
+});
+
+app.put("/api/products/:id", async (req, res) => {
+  try {
+    const { name, description, price, stock, image } = req.body;
+    const [result] = await pool.query(
+      `UPDATE products
+         SET name = COALESCE(?, name),
+             description = COALESCE(?, description),
+             price = COALESCE(?, price),
+             stock = COALESCE(?, stock),
+             image = COALESCE(?, image)
+       WHERE id = ?`,
+      [name, description, price, stock, image, req.params.id]
+    );
+    if (result.affectedRows === 0)
+      return res.status(404).json({ message: "Not found" });
+    const [rows] = await pool.query("SELECT * FROM products WHERE id = ?", [
+      req.params.id,
+    ]);
+    res.json(rows[0]);
+  } catch (e) {
+    res.status(500).json({ error: "Error al actualizar producto" });
+  }
+});
+
+app.delete("/api/products/:id", async (req, res) => {
+  try {
+    const [result] = await pool.query("DELETE FROM products WHERE id = ?", [
+      req.params.id,
+    ]);
+    if (result.affectedRows === 0)
+      return res.status(404).json({ message: "Not found" });
+    res.status(204).send();
+  } catch (e) {
+    res.status(500).json({ error: "Error al borrar producto" });
+  }
+});
+
+// ============================================================
+// ===============          PURCHASES           ===============
+// ============================================================
+
+// ---------- helpers ----------
+function requireDetailsArray(details) {
+  if (!Array.isArray(details) || details.length === 0) {
+    return "Debe incluir al menos un producto en la compra";
+  }
+  if (details.length > 5) {
+    return "No se pueden guardar más de 5 productos por compra";
+  }
+  for (const d of details) {
+    if (
+      !d ||
+      d.product_id == null ||
+      d.quantity == null ||
+      d.price == null ||
+      d.quantity <= 0 ||
+      d.price < 0
+    ) {
+      return "Cada detalle requiere product_id, quantity (>0) y price (>=0)";
+    }
+  }
+  return null;
+}
+
+// ---------- POST /api/purchases ----------
+app.post("/api/purchases", async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    const { user_id, status, details } = req.body;
+
     if (!user_id || !status) {
       return res
         .status(400)
         .json({ message: "user_id y status son requeridos" });
     }
 
-    const total = validateAndCalcTotal(details);
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
+    const err = requireDetailsArray(details);
+    if (err) return res.status(400).json({ message: err });
 
-      // valida y descuenta stock
-      await discountStock(conn, details);
+    await conn.beginTransaction();
 
-      // inserta purchase
-      const [r] = await conn.query(
-        `INSERT INTO purchases (user_id, total, status, purchase_date)
-         VALUES (?, ?, ?, NOW())`,
-        [user_id, total, status]
+    // Calcular total + validar stock
+    let total = 0;
+    for (const { product_id, quantity, price } of details) {
+      const [[prod]] = await conn.query(
+        "SELECT stock FROM products WHERE id = ? FOR UPDATE",
+        [product_id]
       );
-
-      const purchaseId = r.insertId;
-
-      // inserta detalles
-      for (const d of details) {
-        await conn.query(
-          `INSERT INTO purchase_details (purchase_id, product_id, quantity, price)
-           VALUES (?, ?, ?, ?)`,
-          [purchaseId, d.product_id, d.quantity, d.price]
-        );
+      if (!prod) {
+        await conn.rollback();
+        return res
+          .status(404)
+          .json({ message: `Producto ${product_id} no existe` });
       }
-
-      await conn.commit();
-      conn.release();
-
-      const full = await getPurchaseById(purchaseId);
-      return res.status(201).json(full);
-    } catch (e) {
-      try {
-        await pool.query("ROLLBACK");
-      } catch (_) {}
-      try {
-        if (conn) conn.release();
-      } catch (_) {}
-      return res.status(400).json({ message: String(e.message || e) });
+      if (prod.stock < quantity) {
+        await conn.rollback();
+        return res.status(409).json({
+          message: `Stock insuficiente para product_id ${product_id}`,
+        });
+      }
+      total += Number(price) * Number(quantity);
     }
+
+    if (total > 3500) {
+      await conn.rollback();
+      return res
+        .status(400)
+        .json({ message: "El total no puede exceder $3500" });
+    }
+
+    // Insert purchase
+    const [pResult] = await conn.query(
+      `INSERT INTO purchases (user_id, total, status, purchase_date)
+       VALUES (?, ?, ?, NOW())`,
+      [user_id, total, status]
+    );
+    const purchaseId = pResult.insertId;
+
+    // Insert details y descontar stock
+    for (const { product_id, quantity, price } of details) {
+      const subtotal = Number(price) * Number(quantity);
+      await conn.query(
+        `INSERT INTO purchase_details (purchase_id, product_id, quantity, price, subtotal)
+         VALUES (?, ?, ?, ?, ?)`,
+        [purchaseId, product_id, quantity, price, subtotal]
+      );
+      await conn.query(`UPDATE products SET stock = stock - ? WHERE id = ?`, [
+        quantity,
+        product_id,
+      ]);
+    }
+
+    await conn.commit();
+
+    // Respuesta con JOINs
+    const [rows] = await conn.query(
+      `SELECT p.id, u.name AS user, p.total, p.status, p.purchase_date,
+              d.id AS detail_id, d.product_id, pr.name AS product, d.quantity, d.price, d.subtotal
+         FROM purchases p
+    LEFT JOIN users u ON u.id = p.user_id
+    LEFT JOIN purchase_details d ON d.purchase_id = p.id
+    LEFT JOIN products pr ON pr.id = d.product_id
+        WHERE p.id = ?
+     ORDER BY d.id`,
+      [purchaseId]
+    );
+
+    const out = {
+      id: rows[0].id,
+      user: rows[0].user ?? null,
+      total: Number(rows[0].total),
+      status: rows[0].status,
+      purchase_date: rows[0].purchase_date,
+      details: rows
+        .filter((r) => r.detail_id != null)
+        .map((r) => ({
+          id: r.detail_id,
+          product: r.product ?? null,
+          product_id: r.product_id,
+          quantity: r.quantity,
+          price: Number(r.price),
+          subtotal: Number(r.subtotal),
+        })),
+    };
+
+    res.status(201).json(out);
   } catch (e) {
-    return res
-      .status(500)
-      .json({ message: "Error inesperado", error: String(e) });
+    try {
+      await conn.rollback();
+    } catch {}
+    res.status(500).json({ message: "Error inesperado", error: String(e) });
+  } finally {
+    conn.release();
   }
 });
 
-/* =========================
-   PUT /api/purchases/:id
-========================= */
+// ---------- PUT /api/purchases/:id ----------
 app.put("/api/purchases/:id", async (req, res) => {
-  const id = req.params.id;
-  const { user_id, status, details } = req.body || {};
-
+  const conn = await pool.getConnection();
   try {
-    // Compra existente
-    const [rows] = await pool.query("SELECT * FROM purchases WHERE id = ?", [
-      id,
-    ]);
-    if (!rows.length) return res.status(404).json({ message: "Not found" });
-    if (rows[0].status === "COMPLETED") {
+    const id = Number(req.params.id);
+    const { status, details } = req.body;
+
+    const [[purchase]] = await conn.query(
+      "SELECT * FROM purchases WHERE id = ? FOR UPDATE",
+      [id]
+    );
+    if (!purchase) return res.status(404).json({ message: "Not found" });
+    if (purchase.status === "COMPLETED")
       return res
         .status(409)
         .json({ message: "Una compra COMPLETED no puede modificarse" });
-    }
 
-    // Si viene details, validamos y recalculamos total; si no, mantenemos el anterior
-    let newTotal = rows[0].total;
-    if (Array.isArray(details) && details.length > 0) {
-      newTotal = validateAndCalcTotal(details);
-    }
+    const err = requireDetailsArray(details);
+    if (err) return res.status(400).json({ message: err });
 
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
+    await conn.beginTransaction();
 
-      // Restaurar stock previo y borrar detalles actuales (si se mandaron nuevos detalles)
-      if (Array.isArray(details) && details.length > 0) {
-        await restoreStock(conn, id);
-        await conn.query("DELETE FROM purchase_details WHERE purchase_id = ?", [
-          id,
-        ]);
-
-        // Validar y descontar stock con los nuevos detalles
-        await discountStock(conn, details);
-
-        // Insertar nuevos detalles
-        for (const d of details) {
-          await conn.query(
-            `INSERT INTO purchase_details (purchase_id, product_id, quantity, price)
-             VALUES (?, ?, ?, ?)`,
-            [id, d.product_id, d.quantity, d.price]
-          );
-        }
-      }
-
-      // Actualizar encabezado
-      await conn.query(
-        `UPDATE purchases
-           SET user_id = COALESCE(?, user_id),
-               status = COALESCE(?, status),
-               total = ?,
-               purchase_date = NOW()
-         WHERE id = ?`,
-        [user_id ?? null, status ?? null, newTotal, id]
-      );
-
-      await conn.commit();
-      conn.release();
-
-      const full = await getPurchaseById(id);
-      return res.json(full);
-    } catch (e) {
-      try {
-        await pool.query("ROLLBACK");
-      } catch (_) {}
-      try {
-        if (conn) conn.release();
-      } catch (_) {}
-      return res.status(400).json({ message: String(e.message || e) });
-    }
-  } catch (e) {
-    return res
-      .status(500)
-      .json({ message: "Error inesperado", error: String(e) });
-  }
-});
-
-/* =========================
-   DELETE /api/purchases/:id
-========================= */
-app.delete("/api/purchases/:id", async (req, res) => {
-  const id = req.params.id;
-  try {
-    const [rows] = await pool.query(
-      "SELECT status FROM purchases WHERE id = ?",
+    // Restaurar stock de los detalles previos
+    const [prev] = await conn.query(
+      "SELECT product_id, quantity FROM purchase_details WHERE purchase_id = ?",
       [id]
     );
-    if (!rows.length) return res.status(404).json({ message: "Not found" });
-    if (rows[0].status === "COMPLETED") {
-      return res.status(409).json({
-        message: "No se puede borrar una compra en estatus COMPLETED",
-      });
-    }
-
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      // Regresar stock y borrar detalles + encabezado
-      await restoreStock(conn, id);
-      await conn.query("DELETE FROM purchase_details WHERE purchase_id = ?", [
-        id,
+    for (const { product_id, quantity } of prev) {
+      await conn.query("UPDATE products SET stock = stock + ? WHERE id = ?", [
+        quantity,
+        product_id,
       ]);
-      await conn.query("DELETE FROM purchases WHERE id = ?", [id]);
-
-      await conn.commit();
-      conn.release();
-      return res.status(204).send();
-    } catch (e) {
-      try {
-        await pool.query("ROLLBACK");
-      } catch (_) {}
-      try {
-        if (conn) conn.release();
-      } catch (_) {}
-      return res.status(400).json({ message: String(e.message || e) });
     }
+    await conn.query("DELETE FROM purchase_details WHERE purchase_id = ?", [
+      id,
+    ]);
+
+    // Validar stock para nuevos detalles y calcular total
+    let newTotal = 0;
+    for (const { product_id, quantity, price } of details) {
+      const [[prod]] = await conn.query(
+        "SELECT stock FROM products WHERE id = ? FOR UPDATE",
+        [product_id]
+      );
+      if (!prod) {
+        await conn.rollback();
+        return res
+          .status(404)
+          .json({ message: `Producto ${product_id} no existe` });
+      }
+      if (prod.stock < quantity) {
+        await conn.rollback();
+        return res.status(409).json({
+          message: `Stock insuficiente para product_id ${product_id}`,
+        });
+      }
+      newTotal += Number(price) * Number(quantity);
+    }
+    if (newTotal > 3500) {
+      await conn.rollback();
+      return res
+        .status(400)
+        .json({ message: "El total no puede exceder $3500" });
+    }
+
+    // Insertar nuevos detalles + descontar stock
+    for (const { product_id, quantity, price } of details) {
+      const subtotal = Number(price) * Number(quantity);
+      await conn.query(
+        `INSERT INTO purchase_details (purchase_id, product_id, quantity, price, subtotal)
+         VALUES (?, ?, ?, ?, ?)`,
+        [id, product_id, quantity, price, subtotal]
+      );
+      await conn.query("UPDATE products SET stock = stock - ? WHERE id = ?", [
+        quantity,
+        product_id,
+      ]);
+    }
+
+    // Actualizar cabecera
+    await conn.query(
+      `UPDATE purchases
+          SET total = ?, status = ?, purchase_date = NOW()
+        WHERE id = ?`,
+      [newTotal, status ?? purchase.status, id]
+    );
+
+    await conn.commit();
+
+    // Respuesta con JOINs
+    const [rows] = await conn.query(
+      `SELECT p.id, u.name AS user, p.total, p.status, p.purchase_date,
+              d.id AS detail_id, d.product_id, pr.name AS product, d.quantity, d.price, d.subtotal
+         FROM purchases p
+    LEFT JOIN users u ON u.id = p.user_id
+    LEFT JOIN purchase_details d ON d.purchase_id = p.id
+    LEFT JOIN products pr ON pr.id = d.product_id
+        WHERE p.id = ?
+     ORDER BY d.id`,
+      [id]
+    );
+
+    const out = {
+      id: rows[0]?.id ?? id,
+      user: rows[0]?.user ?? null,
+      total: rows[0] ? Number(rows[0].total) : newTotal,
+      status: rows[0]?.status ?? status ?? purchase.status,
+      purchase_date: rows[0]?.purchase_date ?? null,
+      details: rows
+        .filter((r) => r.detail_id != null)
+        .map((r) => ({
+          id: r.detail_id,
+          product: r.product ?? null,
+          product_id: r.product_id,
+          quantity: r.quantity,
+          price: Number(r.price),
+          subtotal: Number(r.subtotal),
+        })),
+    };
+
+    res.json(out);
   } catch (e) {
-    return res
-      .status(500)
-      .json({ message: "Error inesperado", error: String(e) });
+    try {
+      await conn.rollback();
+    } catch {}
+    res.status(500).json({ message: "Error inesperado", error: String(e) });
+  } finally {
+    conn.release();
   }
 });
 
-/* =========================
-   GET /api/purchases
-========================= */
+// ---------- GET /api/purchases (lista con detalles) ----------
 app.get("/api/purchases", async (_req, res) => {
   try {
-    const data = await listPurchases();
-    res.json(data);
+    const [rows] = await pool.query(
+      `SELECT p.id, u.name AS user, p.total, p.status, p.purchase_date,
+              d.id AS detail_id, d.product_id, pr.name AS product, d.quantity, d.price, d.subtotal
+         FROM purchases p
+    LEFT JOIN users u ON u.id = p.user_id
+    LEFT JOIN purchase_details d ON d.purchase_id = p.id
+    LEFT JOIN products pr ON pr.id = d.product_id
+     ORDER BY p.id, d.id`
+    );
+
+    const map = new Map();
+    for (const r of rows) {
+      if (!map.has(r.id)) {
+        map.set(r.id, {
+          id: r.id,
+          user: r.user ?? null,
+          total: Number(r.total),
+          status: r.status,
+          purchase_date: r.purchase_date,
+          details: [],
+        });
+      }
+      if (r.detail_id != null) {
+        map.get(r.id).details.push({
+          id: r.detail_id,
+          product: r.product ?? null,
+          product_id: r.product_id,
+          quantity: r.quantity,
+          price: Number(r.price),
+          subtotal: Number(r.subtotal),
+        });
+      }
+    }
+
+    res.json(Array.from(map.values()));
   } catch (e) {
     res
       .status(500)
-      .json({ message: "Error al obtener compras", error: String(e) });
+      .json({ message: "Error al listar compras", error: String(e) });
   }
 });
 
-/* =========================
-   GET /api/purchases/:id
-========================= */
+// ---------- GET /api/purchases/:id (una compra con detalles) ----------
 app.get("/api/purchases/:id", async (req, res) => {
   try {
-    const data = await getPurchaseById(req.params.id);
-    if (!data) return res.status(404).json({ message: "Not found" });
-    res.json(data);
+    const id = Number(req.params.id);
+    const [rows] = await pool.query(
+      `SELECT p.id, u.name AS user, p.total, p.status, p.purchase_date,
+              d.id AS detail_id, d.product_id, pr.name AS product, d.quantity, d.price, d.subtotal
+         FROM purchases p
+    LEFT JOIN users u ON u.id = p.user_id
+    LEFT JOIN purchase_details d ON d.purchase_id = p.id
+    LEFT JOIN products pr ON pr.id = d.product_id
+        WHERE p.id = ?
+     ORDER BY d.id`,
+      [id]
+    );
+
+    if (!rows.length) return res.status(404).json({ message: "Not found" });
+
+    const out = {
+      id: rows[0].id,
+      user: rows[0].user ?? null,
+      total: Number(rows[0].total),
+      status: rows[0].status,
+      purchase_date: rows[0].purchase_date,
+      details: rows
+        .filter((r) => r.detail_id != null)
+        .map((r) => ({
+          id: r.detail_id,
+          product: r.product ?? null,
+          product_id: r.product_id,
+          quantity: r.quantity,
+          price: Number(r.price),
+          subtotal: Number(r.subtotal),
+        })),
+    };
+
+    res.json(out);
   } catch (e) {
     res
       .status(500)
@@ -397,9 +460,63 @@ app.get("/api/purchases/:id", async (req, res) => {
   }
 });
 
-/* =========================
-   Start
-========================= */
+// ---------- DELETE /api/purchases/:id ----------
+app.delete("/api/purchases/:id", async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    const id = Number(req.params.id);
+
+    await conn.beginTransaction();
+
+    const [[p]] = await conn.query(
+      "SELECT id, status FROM purchases WHERE id = ? FOR UPDATE",
+      [id]
+    );
+    if (!p) {
+      await conn.rollback();
+      return res.status(404).json({ message: "Not found" });
+    }
+    if (p.status === "COMPLETED") {
+      await conn.rollback();
+      return res
+        .status(409)
+        .json({ message: "No se pueden borrar compras en estatus COMPLETED" });
+    }
+
+    // Restaurar stock por cada detalle
+    const [details] = await conn.query(
+      "SELECT product_id, quantity FROM purchase_details WHERE purchase_id = ?",
+      [id]
+    );
+    for (const { product_id, quantity } of details) {
+      await conn.query("UPDATE products SET stock = stock + ? WHERE id = ?", [
+        quantity,
+        product_id,
+      ]);
+    }
+
+    await conn.query("DELETE FROM purchase_details WHERE purchase_id = ?", [
+      id,
+    ]);
+    await conn.query("DELETE FROM purchases WHERE id = ?", [id]);
+
+    await conn.commit();
+    res
+      .status(200)
+      .json({ message: "Compra eliminada", id: Number(req.params.id) });
+  } catch (e) {
+    try {
+      await conn.rollback();
+    } catch {}
+    res
+      .status(500)
+      .json({ message: "Error al borrar compra", error: String(e) });
+  } finally {
+    conn.release();
+  }
+});
+
+// ------------------------ Start ------------------------
 const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, () =>
   console.log(`API listening on http://localhost:${PORT}`)
