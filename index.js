@@ -216,17 +216,8 @@ app.post("/api/purchases", async (req, res) => {
       user: rows[0].user ?? null,
       total: Number(rows[0].total),
       status: rows[0].status,
-      purchase_date: rows[0].purchase_date,
-      details: rows
-        .filter((r) => r.detail_id != null)
-        .map((r) => ({
-          id: r.detail_id,
-          product: r.product ?? null,
-          product_id: r.product_id,
-          quantity: r.quantity,
-          price: Number(r.price),
-          subtotal: Number(r.subtotal),
-        })),
+      fecha: rows[0].purchase_date,
+      details: rows.filter((r) => r.detail_id != null).map((r) => ({})),
     };
 
     res.status(201).json(out);
